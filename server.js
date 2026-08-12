@@ -19,12 +19,13 @@ const PORT = process.env.PORT || 4000;
 // ---------- Simple JSON "database" ----------
 function loadDB() {
   if (!fs.existsSync(DB_PATH)) {
-    const empty = { users: [], servers: [], messages: [], sessions: {} };
+    const empty = { users: [], servers: [], messages: [], sessions: {}, dms: [] };
     fs.writeFileSync(DB_PATH, JSON.stringify(empty, null, 2));
     return empty;
   }
   const data = JSON.parse(fs.readFileSync(DB_PATH, 'utf-8'));
   if (!data.sessions) data.sessions = {}; // migrate older db.json files
+  if (!data.dms) data.dms = [];
   return data;
 }
 function saveDB(db) {
@@ -193,6 +194,49 @@ app.get('/api/channels/:channelId/messages', authMiddleware, (req, res) => {
   res.json(msgs);
 });
 
+// ---------- Direct messages (DMs) ----------
+// A DM "room" is identified by a deterministic id built from both users' ids,
+// so it's found the same way from either side of the conversation.
+function dmIdFor(a, b) { return 'dm:' + [a, b].sort().join(':'); }
+
+// --- List my DM conversations ---
+app.get('/api/dms', authMiddleware, (req, res) => {
+  const mine = db.dms.filter(d => d.participantIds.includes(req.userId));
+  const result = mine.map(d => {
+    const otherId = d.participantIds.find(id => id !== req.userId);
+    const other = db.users.find(u => u.id === otherId);
+    return {
+      dmId: d.id,
+      otherUser: other ? publicUser(other) : { id: otherId, username: 'unknown', displayName: 'Удалённый пользователь', avatarDataUrl: null },
+    };
+  });
+  res.json(result);
+});
+
+// --- Start (or reuse) a DM conversation by username ---
+app.post('/api/dms', authMiddleware, (req, res) => {
+  const { username } = req.body;
+  const target = db.users.find(u => u.username === username);
+  if (!target) return res.status(404).json({ error: 'Пользователь не найден' });
+  if (target.id === req.userId) return res.status(400).json({ error: 'Нельзя написать самому себе' });
+  const id = dmIdFor(req.userId, target.id);
+  let dm = db.dms.find(d => d.id === id);
+  if (!dm) {
+    dm = { id, participantIds: [req.userId, target.id] };
+    db.dms.push(dm);
+    saveDB(db);
+  }
+  res.json({ dmId: dm.id, otherUser: publicUser(target) });
+});
+
+// --- DM message history ---
+app.get('/api/dms/:dmId/messages', authMiddleware, (req, res) => {
+  const dm = db.dms.find(d => d.id === req.params.dmId);
+  if (!dm || !dm.participantIds.includes(req.userId)) return res.status(403).json({ error: 'Нет доступа' });
+  const msgs = db.messages.filter(m => m.channelId === req.params.dmId).slice(-200);
+  res.json(msgs);
+});
+
 // ---------- HTTP + Socket.io ----------
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: '*' } });
@@ -238,6 +282,10 @@ io.on('connection', (socket) => {
 
   socket.on('send_message', ({ channelId, content }) => {
     if (!content || !content.trim()) return;
+    if (channelId.startsWith('dm:')) {
+      const dm = db.dms.find(d => d.id === channelId);
+      if (!dm || !dm.participantIds.includes(socket.userId)) return; // not a participant, ignore
+    }
     const message = {
       id: uuid(),
       channelId,
