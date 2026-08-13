@@ -19,13 +19,14 @@ const PORT = process.env.PORT || 4000;
 // ---------- Simple JSON "database" ----------
 function loadDB() {
   if (!fs.existsSync(DB_PATH)) {
-    const empty = { users: [], servers: [], messages: [], sessions: {}, dms: [] };
+    const empty = { users: [], servers: [], messages: [], sessions: {}, dms: [], friendships: [] };
     fs.writeFileSync(DB_PATH, JSON.stringify(empty, null, 2));
     return empty;
   }
   const data = JSON.parse(fs.readFileSync(DB_PATH, 'utf-8'));
   if (!data.sessions) data.sessions = {}; // migrate older db.json files
   if (!data.dms) data.dms = [];
+  if (!data.friendships) data.friendships = [];
   return data;
 }
 function saveDB(db) {
@@ -237,6 +238,71 @@ app.get('/api/dms/:dmId/messages', authMiddleware, (req, res) => {
   res.json(msgs);
 });
 
+// ---------- Friends ----------
+// A friendship row goes through two states: 'pending' (request sent, not yet
+// answered) then 'accepted'. Declining or unfriending just removes the row.
+
+app.get('/api/friends', authMiddleware, (req, res) => {
+  const mine = db.friendships.filter(f => f.users.includes(req.userId));
+  const otherOf = (f) => db.users.find(u => u.id === f.users.find(id => id !== req.userId));
+
+  const accepted = mine
+    .filter(f => f.status === 'accepted')
+    .map(f => ({ friendshipId: f.id, user: publicUser(otherOf(f)) }));
+
+  const incoming = mine
+    .filter(f => f.status === 'pending' && f.requestedBy !== req.userId)
+    .map(f => ({ friendshipId: f.id, user: publicUser(otherOf(f)) }));
+
+  const outgoing = mine
+    .filter(f => f.status === 'pending' && f.requestedBy === req.userId)
+    .map(f => ({ friendshipId: f.id, user: publicUser(otherOf(f)) }));
+
+  res.json({ accepted, incoming, outgoing });
+});
+
+app.post('/api/friends/request', authMiddleware, (req, res) => {
+  const { username } = req.body;
+  const target = db.users.find(u => u.username === username);
+  if (!target) return res.status(404).json({ error: 'Пользователь не найден' });
+  if (target.id === req.userId) return res.status(400).json({ error: 'Нельзя добавить самого себя' });
+  const existing = db.friendships.find(f => f.users.includes(req.userId) && f.users.includes(target.id));
+  if (existing) {
+    return res.status(400).json({ error: existing.status === 'accepted' ? 'Уже в друзьях' : 'Заявка уже отправлена' });
+  }
+  const friendship = { id: uuid(), users: [req.userId, target.id], status: 'pending', requestedBy: req.userId };
+  db.friendships.push(friendship);
+  saveDB(db);
+  res.json({ friendshipId: friendship.id, user: publicUser(target) });
+});
+
+app.post('/api/friends/:id/accept', authMiddleware, (req, res) => {
+  const f = db.friendships.find(x => x.id === req.params.id);
+  if (!f || !f.users.includes(req.userId)) return res.status(404).json({ error: 'Заявка не найдена' });
+  if (f.requestedBy === req.userId) return res.status(400).json({ error: 'Нельзя принять свою же заявку' });
+  f.status = 'accepted';
+  saveDB(db);
+  res.json({ ok: true });
+});
+
+// Declining an incoming request or cancelling one you sent both just delete the row.
+app.post('/api/friends/:id/decline', authMiddleware, (req, res) => {
+  const idx = db.friendships.findIndex(x => x.id === req.params.id && x.users.includes(req.userId));
+  if (idx === -1) return res.status(404).json({ error: 'Заявка не найдена' });
+  db.friendships.splice(idx, 1);
+  saveDB(db);
+  res.json({ ok: true });
+});
+
+// Unfriending an existing friend.
+app.delete('/api/friends/:id', authMiddleware, (req, res) => {
+  const idx = db.friendships.findIndex(x => x.id === req.params.id && x.users.includes(req.userId));
+  if (idx === -1) return res.status(404).json({ error: 'Не найдено' });
+  db.friendships.splice(idx, 1);
+  saveDB(db);
+  res.json({ ok: true });
+});
+
 // ---------- HTTP + Socket.io ----------
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: '*' } });
@@ -269,8 +335,17 @@ function leaveAllVoiceRooms(socket) {
   });
 }
 
+// In-memory online presence: userId -> number of connected sockets
+// (a person can have the app open in more than one window/device).
+const onlineCounts = new Map();
+
 io.on('connection', (socket) => {
   console.log(`[connect] ${socket.username} (${socket.id})`);
+
+  const wasOffline = !onlineCounts.has(socket.userId);
+  onlineCounts.set(socket.userId, (onlineCounts.get(socket.userId) || 0) + 1);
+  if (wasOffline) io.emit('presence', { userId: socket.userId, online: true });
+  socket.emit('presence_snapshot', { onlineUserIds: Array.from(onlineCounts.keys()) });
 
   socket.on('join_channel', (channelId) => {
     socket.join(channelId);
@@ -338,6 +413,13 @@ io.on('connection', (socket) => {
   socket.on('disconnect', () => {
     console.log(`[disconnect] ${socket.username}`);
     leaveAllVoiceRooms(socket);
+    const count = (onlineCounts.get(socket.userId) || 1) - 1;
+    if (count <= 0) {
+      onlineCounts.delete(socket.userId);
+      io.emit('presence', { userId: socket.userId, online: false });
+    } else {
+      onlineCounts.set(socket.userId, count);
+    }
   });
 });
 
